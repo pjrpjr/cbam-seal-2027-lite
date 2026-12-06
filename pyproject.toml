@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cbam-seal-2027-lite"
+version = "0.1.0"
+description = "Pure-stdlib EU CBAM (EU) 2023/956 + Omnibus (EU) 2025/2083 Sept 30 2027 annual declaration, 50t de minimis gate, EUR 100/tCO2e Art. 26 shortfall calculator, and bilateral Operator+Verifier Ed25519 sealer."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+cbam-seal = "adapters.eu_cbam_surrender_seal.cbam_seal:main"
+
+[tool.setuptools.packages.find]
+include = ["sovereign_core*", "adapters*"]
