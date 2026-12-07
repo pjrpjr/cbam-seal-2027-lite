@@ -33,6 +33,48 @@ COSIGN_SCHEMA = "sovereign.cosign.v1"
 RFC3161_SCHEMA = "rfc3161.tsq.v1"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ROLE_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+_RFC3161_ALLOWED_KEYS = frozenset(
+    {
+        "schema",
+        "hash_algorithm",
+        "message_imprint_sha256",
+        "tsq_der_b64",
+        "tsq_sha256",
+        "cert_req",
+        "nonce_hex",
+        "created_at",
+        "tsr_der_b64",
+        "tsr_sha256",
+        "tsa_url",
+    }
+)
+_COSIGN_ALLOWED_KEYS = frozenset(
+    {
+        "schema",
+        "status",
+        "cert_id",
+        "adapter",
+        "subject",
+        "issued_at",
+        "nonce",
+        "payload_sha256",
+        "expected_counterparty_role",
+        "rfc3161_tsa",
+        "primary",
+        "counterparty",
+        "payload",
+    }
+)
+_SIGNER_ALLOWED_KEYS = frozenset(
+    {
+        "role",
+        "key_fingerprint",
+        "pub_key_pem",
+        "signed_at",
+        "envelope_sha256",
+        "signature_b64",
+    }
+)
 
 
 def sanitize_role(role: str) -> str:
@@ -147,11 +189,25 @@ def sign_bytes_ed25519(data: bytes, priv_key_path: Path) -> str:
         return base64.b64encode(sig_path.read_bytes()).decode("ascii")
 
 
+def _strict_b64decode(val: Any) -> bytes | None:
+    """Decode canonical ASCII base64 strictly (rejecting whitespace and non-canonical padding bits)."""
+    if not isinstance(val, str) or not val:
+        return None
+    try:
+        raw = base64.b64decode(val.encode("ascii"), validate=True)
+    except Exception:
+        return None
+    if base64.b64encode(raw).decode("ascii") != val:
+        return None
+    return raw
+
+
 def verify_bytes_ed25519(data: bytes, signature_b64: str, pub_key_pem: str) -> tuple[bool, str]:
     """Verify an Ed25519 base64 signature against raw bytes and PEM public key."""
-    try:
-        sig_bytes = base64.b64decode(signature_b64, validate=True)
-    except Exception:
+    if not isinstance(pub_key_pem, str):
+        return False, "invalid_pub_key_pem"
+    sig_bytes = _strict_b64decode(signature_b64)
+    if sig_bytes is None:
         return False, "invalid_signature_base64"
 
     with tempfile.TemporaryDirectory(prefix="sov_covrfy_") as td:
@@ -182,10 +238,11 @@ def verify_bytes_ed25519(data: bytes, signature_b64: str, pub_key_pem: str) -> t
     return True, "VERIFIED_ED25519"
 
 
-def _parse_openssl_tsq_text(text: str) -> tuple[str | None, str | None, str | None]:
-    """Parse `openssl ts -query -text` output into (hash_alg, message_hex, nonce_hex)."""
+def _parse_openssl_tsq_details(text: str) -> tuple[str | None, str | None, str | None, bool | None]:
+    """Parse `openssl ts -query -text` output into (hash_alg, message_hex, nonce_hex, cert_req)."""
     hash_alg: str | None = None
     nonce_hex: str | None = None
+    cert_req: bool | None = None
     hex_chunks: list[str] = []
     in_msg_data = False
 
@@ -204,7 +261,15 @@ def _parse_openssl_tsq_text(text: str) -> tuple[str | None, str | None, str | No
             if val.lower() != "unspecified":
                 nonce_hex = val
             continue
-        if line.startswith("Policy OID:") or line.startswith("Certificate required:") or line.startswith("Extensions:"):
+        if line.startswith("Certificate required:"):
+            in_msg_data = False
+            val = line.split(":", 1)[1].strip().lower()
+            if val == "yes":
+                cert_req = True
+            elif val == "no":
+                cert_req = False
+            continue
+        if line.startswith("Policy OID:") or line.startswith("Extensions:"):
             in_msg_data = False
             continue
         if in_msg_data and " - " in line:
@@ -217,6 +282,12 @@ def _parse_openssl_tsq_text(text: str) -> tuple[str | None, str | None, str | No
                     hex_chunks.append(token.lower())
 
     msg_hex = "".join(hex_chunks) if hex_chunks else None
+    return hash_alg, msg_hex, nonce_hex, cert_req
+
+
+def _parse_openssl_tsq_text(text: str) -> tuple[str | None, str | None, str | None]:
+    """Parse `openssl ts -query -text` output into (hash_alg, message_hex, nonce_hex)."""
+    hash_alg, msg_hex, nonce_hex, _ = _parse_openssl_tsq_details(text)
     return hash_alg, msg_hex, nonce_hex
 
 
@@ -283,13 +354,88 @@ def attach_rfc3161_tsr(
     return updated
 
 
-def verify_rfc3161_anchor(
+def _read_der_tlv(buf: bytes, offset: int) -> tuple[int, bytes, int] | None:
+    """Read one strict ASN.1 DER TLV at offset -> (tag, value_bytes, next_offset) or None."""
+    n = len(buf)
+    if offset >= n:
+        return None
+    tag = buf[offset]
+    if (tag & 0x1F) == 0x1F:
+        return None
+    offset += 1
+    if offset >= n:
+        return None
+    first_len = buf[offset]
+    offset += 1
+    if first_len == 0x80:
+        return None
+    if first_len < 0x80:
+        length = first_len
+    else:
+        num_octets = first_len & 0x7F
+        if num_octets == 0 or offset + num_octets > n:
+            return None
+        len_bytes = buf[offset : offset + num_octets]
+        if len_bytes[0] == 0x00:
+            return None
+        length = int.from_bytes(len_bytes, "big")
+        if length < 0x80:
+            return None
+        offset += num_octets
+    end = offset + length
+    if end > n:
+        return None
+    return tag, buf[offset:end], end
+
+
+def _validate_der_tsq_strict(tsq_bytes: bytes) -> tuple[bool, str]:
+    """Enforce strict ASN.1 DER canonical encoding (X.690) on a RFC 3161 TimeStampReq."""
+    outer = _read_der_tlv(tsq_bytes, 0)
+    if outer is None:
+        return False, "rfc3161_der_malformed"
+    outer_tag, seq_body, next_off = outer
+    if outer_tag != 0x30 or next_off != len(tsq_bytes):
+        return False, "rfc3161_der_noncanonical_outer"
+
+    pos = 0
+    child_count = 0
+    while pos < len(seq_body):
+        child = _read_der_tlv(seq_body, pos)
+        if child is None:
+            return False, "rfc3161_der_malformed_field"
+        c_tag, c_val, pos = child
+        child_count += 1
+        if c_tag == 0x01:
+            if len(c_val) != 1 or c_val[0] not in (0x00, 0xFF):
+                return False, "rfc3161_der_noncanonical_boolean"
+            if c_val[0] == 0x00:
+                return False, "rfc3161_der_default_boolean_encoded"
+        if c_tag == 0x02:
+            if len(c_val) == 0:
+                return False, "rfc3161_der_empty_integer"
+            if len(c_val) > 1 and (
+                (c_val[0] == 0x00 and (c_val[1] & 0x80) == 0)
+                or (c_val[0] == 0xFF and (c_val[1] & 0x80) != 0)
+            ):
+                return False, "rfc3161_der_noncanonical_integer"
+
+    if child_count < 2:
+        return False, "rfc3161_der_incomplete_tsq"
+    return True, "OK"
+
+
+def _precheck_rfc3161_anchor(
     anchor: dict[str, Any],
     expected_digest_hex: str,
-    *,
-    ca_file: Path | None = None,
-) -> tuple[bool, str]:
-    """Offline verify an RFC 3161 TSQ anchor (and optional TSR when CAfile is supplied)."""
+) -> tuple[bool, str, bytes | None, bytes | None]:
+    """Pure-Python integrity pre-checks for an RFC 3161 anchor before invoking OpenSSL."""
+    if not isinstance(anchor, dict):
+        return False, "rfc3161_invalid_anchor", None, None
+
+    extra_keys = set(anchor.keys()) - _RFC3161_ALLOWED_KEYS
+    if extra_keys:
+        return False, f"rfc3161_unexpected_field:{sorted(extra_keys)[0]}", None, None
+
     required = (
         "schema",
         "hash_algorithm",
@@ -299,26 +445,61 @@ def verify_rfc3161_anchor(
     )
     for k in required:
         if k not in anchor:
-            return False, f"rfc3161_missing_field:{k}"
+            return False, f"rfc3161_missing_field:{k}", None, None
 
     if anchor["schema"] != RFC3161_SCHEMA:
-        return False, "rfc3161_unsupported_schema"
+        return False, "rfc3161_unsupported_schema", None, None
 
-    norm_expected = expected_digest_hex.strip().lower()
-    if str(anchor["message_imprint_sha256"]).lower() != norm_expected:
-        return False, "rfc3161_digest_mismatch"
+    if anchor["hash_algorithm"] != "sha256":
+        return False, "rfc3161_unsupported_hash_algorithm", None, None
 
-    try:
-        tsq_bytes = base64.b64decode(str(anchor["tsq_der_b64"]), validate=True)
-    except Exception:
-        return False, "rfc3161_invalid_tsq_base64"
+    norm_expected = str(expected_digest_hex).strip().lower()
+    if not _HEX64_RE.match(norm_expected):
+        return False, "rfc3161_invalid_expected_digest", None, None
+
+    if anchor["message_imprint_sha256"] != norm_expected:
+        return False, "rfc3161_digest_mismatch", None, None
+
+    tsq_bytes = _strict_b64decode(anchor["tsq_der_b64"])
+    if tsq_bytes is None:
+        return False, "rfc3161_invalid_tsq_base64", None, None
 
     if sha256_hex(tsq_bytes) != anchor["tsq_sha256"]:
-        return False, "rfc3161_tsq_sha256_mismatch"
+        return False, "rfc3161_tsq_sha256_mismatch", None, None
+
+    der_ok, der_reason = _validate_der_tsq_strict(tsq_bytes)
+    if not der_ok:
+        return False, der_reason, None, None
 
     if bytes.fromhex(norm_expected) not in tsq_bytes:
-        return False, "rfc3161_der_digest_missing"
+        return False, "rfc3161_der_digest_missing", None, None
 
+    tsr_bytes: bytes | None = None
+    tsr_b64 = anchor.get("tsr_der_b64")
+    if tsr_b64 is not None:
+        tsr_bytes = _strict_b64decode(tsr_b64)
+        if tsr_bytes is None:
+            return False, "rfc3161_invalid_tsr_base64", None, None
+        if anchor.get("tsr_sha256") != sha256_hex(tsr_bytes):
+            return False, "rfc3161_tsr_sha256_mismatch", None, None
+    elif anchor.get("tsr_sha256") is not None:
+        return False, "rfc3161_orphan_tsr_sha256", None, None
+
+    return True, "OK", tsq_bytes, tsr_bytes
+
+
+def verify_rfc3161_anchor(
+    anchor: dict[str, Any],
+    expected_digest_hex: str,
+    *,
+    ca_file: Path | None = None,
+) -> tuple[bool, str]:
+    """Offline verify an RFC 3161 TSQ anchor (and optional TSR when CAfile is supplied)."""
+    ok_pre, reason_pre, tsq_bytes, tsr_bytes = _precheck_rfc3161_anchor(anchor, expected_digest_hex)
+    if not ok_pre or tsq_bytes is None:
+        return False, reason_pre
+
+    norm_expected = str(expected_digest_hex).strip().lower()
     with tempfile.TemporaryDirectory(prefix="sov_tsvrfy_") as td:
         tsq_path = Path(td) / "request.tsq"
         tsq_path.write_bytes(tsq_bytes)
@@ -330,38 +511,46 @@ def verify_rfc3161_anchor(
         if inspect.returncode != 0:
             return False, "rfc3161_openssl_tsq_invalid"
 
-        hash_alg, msg_hex, _ = _parse_openssl_tsq_text(inspect.stdout)
+        hash_alg, msg_hex, parsed_nonce, parsed_cert_req = _parse_openssl_tsq_details(inspect.stdout)
         if hash_alg != "sha256":
             return False, f"rfc3161_unexpected_alg:{hash_alg}"
         if msg_hex != norm_expected:
             return False, "rfc3161_tsq_imprint_mismatch"
+        if "cert_req" in anchor:
+            if not isinstance(anchor["cert_req"], bool) or parsed_cert_req is None or anchor["cert_req"] != parsed_cert_req:
+                return False, "rfc3161_cert_req_mismatch"
+        if "nonce_hex" in anchor and anchor["nonce_hex"] != parsed_nonce:
+            return False, "rfc3161_nonce_mismatch"
 
-        tsr_b64 = anchor.get("tsr_der_b64")
-        if tsr_b64 and ca_file is not None:
-            try:
-                tsr_bytes = base64.b64decode(str(tsr_b64), validate=True)
-            except Exception:
-                return False, "rfc3161_invalid_tsr_base64"
+        if tsr_bytes is not None:
             tsr_path = Path(td) / "response.tsr"
             tsr_path.write_bytes(tsr_bytes)
-            verify_proc = subprocess.run(
-                [
-                    "openssl",
-                    "ts",
-                    "-verify",
-                    "-in",
-                    str(tsr_path),
-                    "-queryfile",
-                    str(tsq_path),
-                    "-CAfile",
-                    str(ca_file),
-                ],
+            if ca_file is not None:
+                verify_proc = subprocess.run(
+                    [
+                        "openssl",
+                        "ts",
+                        "-verify",
+                        "-in",
+                        str(tsr_path),
+                        "-queryfile",
+                        str(tsq_path),
+                        "-CAfile",
+                        str(ca_file),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if verify_proc.returncode != 0:
+                    return False, "rfc3161_tsr_verify_failed"
+                return True, "VERIFIED_RFC3161_TSR"
+            reply_proc = subprocess.run(
+                ["openssl", "ts", "-reply", "-in", str(tsr_path), "-text"],
                 capture_output=True,
                 text=True,
             )
-            if verify_proc.returncode != 0:
-                return False, "rfc3161_tsr_verify_failed"
-            return True, "VERIFIED_RFC3161_TSR"
+            if reply_proc.returncode != 0:
+                return False, "rfc3161_openssl_tsr_invalid"
 
     return True, "VERIFIED_RFC3161_TSQ_OFFLINE"
 
@@ -457,7 +646,15 @@ def initiate_cosign(
     return cert
 
 
-def _verify_primary_section(cert: dict[str, Any]) -> tuple[bool, str]:
+def _precheck_primary_section(cert: dict[str, Any]) -> tuple[bool, str, bytes | None]:
+    """Pure-Python schema, payload-hash, RFC3161-precheck, and primary envelope hash validation."""
+    if not isinstance(cert, dict):
+        return False, "invalid_cert_type", None
+
+    extra_top = set(cert.keys()) - _COSIGN_ALLOWED_KEYS
+    if extra_top:
+        return False, f"unexpected_field:{sorted(extra_top)[0]}", None
+
     required_top = (
         "schema",
         "cert_id",
@@ -473,35 +670,57 @@ def _verify_primary_section(cert: dict[str, Any]) -> tuple[bool, str]:
     )
     for k in required_top:
         if k not in cert:
-            return False, f"missing_field:{k}"
+            return False, f"missing_field:{k}", None
 
     if cert["schema"] != COSIGN_SCHEMA:
-        return False, "unsupported_cosign_schema"
+        return False, "unsupported_cosign_schema", None
 
     recomputed_payload = sha256_hex(canonical_json(cert["payload"]))
     if recomputed_payload != cert["payload_sha256"]:
-        return False, "payload_sha256_mismatch"
+        return False, "payload_sha256_mismatch", None
 
-    ok_tsa, reason_tsa = verify_rfc3161_anchor(cert["rfc3161_tsa"], recomputed_payload)
+    ok_tsa_pre, reason_tsa_pre, _, _ = _precheck_rfc3161_anchor(cert["rfc3161_tsa"], recomputed_payload)
+    if not ok_tsa_pre:
+        return False, reason_tsa_pre, None
+
+    primary = cert["primary"]
+    if not isinstance(primary, dict):
+        return False, "primary_missing", None
+    extra_primary = set(primary.keys()) - _SIGNER_ALLOWED_KEYS
+    if extra_primary:
+        return False, f"primary_unexpected_field:{sorted(extra_primary)[0]}", None
+    for k in ("role", "key_fingerprint", "pub_key_pem", "signed_at", "envelope_sha256", "signature_b64"):
+        if k not in primary:
+            return False, f"primary_missing_field:{k}", None
+
+    if not isinstance(primary["pub_key_pem"], str) or not isinstance(primary["signature_b64"], str):
+        return False, "primary_invalid_field_type", None
+
+    if primary["signed_at"] != cert["issued_at"]:
+        return False, "primary_signed_at_mismatch", None
+
+    p_pub = primary["pub_key_pem"]
+    if sha256_hex(p_pub.encode("utf-8"))[:16] != primary["key_fingerprint"]:
+        return False, "primary_key_fingerprint_mismatch", None
+
+    p_env = _primary_envelope_bytes(cert)
+    if sha256_hex(p_env) != primary["envelope_sha256"]:
+        return False, "primary_envelope_sha256_mismatch", None
+
+    return True, "PRIMARY_PRECHECK_OK", p_env
+
+
+def _verify_primary_section(cert: dict[str, Any], *, ca_file: Path | None = None) -> tuple[bool, str]:
+    ok_pre, reason_pre, p_env = _precheck_primary_section(cert)
+    if not ok_pre or p_env is None:
+        return False, reason_pre
+
+    ok_tsa, reason_tsa = verify_rfc3161_anchor(cert["rfc3161_tsa"], cert["payload_sha256"], ca_file=ca_file)
     if not ok_tsa:
         return False, reason_tsa
 
     primary = cert["primary"]
-    if not isinstance(primary, dict):
-        return False, "primary_missing"
-    for k in ("role", "key_fingerprint", "pub_key_pem", "signed_at", "envelope_sha256", "signature_b64"):
-        if k not in primary:
-            return False, f"primary_missing_field:{k}"
-
-    p_pub = str(primary["pub_key_pem"])
-    if sha256_hex(p_pub.encode("utf-8"))[:16] != primary["key_fingerprint"]:
-        return False, "primary_key_fingerprint_mismatch"
-
-    p_env = _primary_envelope_bytes(cert)
-    if sha256_hex(p_env) != primary["envelope_sha256"]:
-        return False, "primary_envelope_sha256_mismatch"
-
-    ok_sig, reason_sig = verify_bytes_ed25519(p_env, str(primary["signature_b64"]), p_pub)
+    ok_sig, reason_sig = verify_bytes_ed25519(p_env, primary["signature_b64"], primary["pub_key_pem"])
     if not ok_sig:
         return False, f"primary_{reason_sig}"
     return True, "PRIMARY_VERIFIED"
@@ -583,18 +802,10 @@ def verify_cosigned_attestation(
     ca_file: Path | None = None,
 ) -> tuple[bool, str]:
     """Independently verify bilateral dual-key Ed25519 signatures and RFC 3161 TSA anchor offline."""
-    ok_primary, reason = _verify_primary_section(cert)
-    if not ok_primary:
-        return False, reason
-
-    if ca_file is not None:
-        ok_tsa, reason_tsa = verify_rfc3161_anchor(
-            cert["rfc3161_tsa"],
-            cert["payload_sha256"],
-            ca_file=ca_file,
-        )
-        if not ok_tsa:
-            return False, reason_tsa
+    # Phase 1: fast pure-Python schema, digest, and envelope checks (zero subprocesses on hash mismatch)
+    ok_pre, reason_pre, p_env = _precheck_primary_section(cert)
+    if not ok_pre or p_env is None:
+        return False, reason_pre
 
     if cert.get("status") != "BILATERAL_COSIGNED":
         return False, "not_bilateral_cosigned"
@@ -602,6 +813,10 @@ def verify_cosigned_attestation(
     cp = cert.get("counterparty")
     if not isinstance(cp, dict):
         return False, "counterparty_missing"
+
+    extra_cp = set(cp.keys()) - _SIGNER_ALLOWED_KEYS
+    if extra_cp:
+        return False, f"counterparty_unexpected_field:{sorted(extra_cp)[0]}"
 
     for k in ("role", "key_fingerprint", "pub_key_pem", "signed_at", "envelope_sha256", "signature_b64"):
         if k not in cp:
@@ -615,7 +830,10 @@ def verify_cosigned_attestation(
         if cert["primary"]["role"] != exp_p or cp["role"] != exp_cp:
             return False, "expected_roles_mismatch"
 
-    cp_pub = str(cp["pub_key_pem"])
+    if not isinstance(cp["pub_key_pem"], str) or not isinstance(cp["signature_b64"], str):
+        return False, "counterparty_invalid_field_type"
+
+    cp_pub = cp["pub_key_pem"]
     if sha256_hex(cp_pub.encode("utf-8"))[:16] != cp["key_fingerprint"]:
         return False, "counterparty_key_fingerprint_mismatch"
 
@@ -626,7 +844,20 @@ def verify_cosigned_attestation(
     if sha256_hex(cp_env) != cp["envelope_sha256"]:
         return False, "counterparty_envelope_sha256_mismatch"
 
-    ok_sig, reason_sig = verify_bytes_ed25519(cp_env, str(cp["signature_b64"]), cp_pub)
+    # Phase 2: OpenSSL cryptographic verification (RFC 3161 TSQ/TSR + dual Ed25519 signatures)
+    ok_tsa, reason_tsa = verify_rfc3161_anchor(
+        cert["rfc3161_tsa"],
+        cert["payload_sha256"],
+        ca_file=ca_file,
+    )
+    if not ok_tsa:
+        return False, reason_tsa
+
+    ok_p_sig, reason_p_sig = verify_bytes_ed25519(p_env, cert["primary"]["signature_b64"], cert["primary"]["pub_key_pem"])
+    if not ok_p_sig:
+        return False, f"primary_{reason_p_sig}"
+
+    ok_sig, reason_sig = verify_bytes_ed25519(cp_env, cp["signature_b64"], cp_pub)
     if not ok_sig:
         return False, f"counterparty_{reason_sig}"
 

@@ -56,13 +56,48 @@ CBAM_SECTORS: dict[str, dict[str, Any]] = {
 _EORI_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{6,15}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ACCRED_RE = re.compile(r"^(DAKKS|COFRAC|ACCREDIA|ENAC|RVA|BELAC|SWEDAC|FINAS|NAB)-[A-Z0-9-]{4,}$", re.IGNORECASE)
+_CN_RAW_ALLOWED_RE = re.compile(r"^[0-9][0-9 .\-]*$")
+_CN_8DIGIT_RE = re.compile(r"^[0-9]{8}$")
+_ISO2_RE = re.compile(r"^[A-Z]{2}$")
+
+
+def _parse_decimal(val: Any, default: str | None = None) -> tuple[Decimal | None, bool]:
+    """Parse a finite Decimal strictly (rejecting bool, NaN, Infinity, and malformed values)."""
+    if val is None:
+        return (Decimal(default), True) if default is not None else (None, False)
+    if isinstance(val, bool):
+        return None, False
+    try:
+        d = Decimal(val.strip()) if isinstance(val, str) else Decimal(str(val))
+    except Exception:
+        return None, False
+    if not d.is_finite():
+        return None, False
+    return d, True
 
 
 def _dec(val: Any, default: str = "0") -> Decimal:
-    try:
-        return Decimal(str(val if val is not None else default))
-    except Exception:
-        return Decimal(default)
+    parsed, ok = _parse_decimal(val, default=default)
+    return parsed if (ok and parsed is not None) else Decimal(default)
+
+
+def validate_cn_code(cn_code: Any, sector: str) -> tuple[bool, str, str]:
+    """Validate and normalize an 8-digit EU Combined Nomenclature (CN) code for a CBAM sector."""
+    norm_sector = str(sector or "").strip().upper()
+    if norm_sector not in CBAM_SECTORS:
+        return False, "", "UNKNOWN_CBAM_SECTOR"
+    if cn_code is None or isinstance(cn_code, bool):
+        return False, "", "INVALID_CN_CODE_FORMAT"
+    raw = str(cn_code).strip()
+    if not _CN_RAW_ALLOWED_RE.match(raw):
+        return False, "", "INVALID_CN_CODE_FORMAT"
+    digits = re.sub(r"[ .\-]+", "", raw)
+    if not _CN_8DIGIT_RE.match(digits):
+        return False, "", "INVALID_CN_CODE_FORMAT"
+    sec_cfg = CBAM_SECTORS[norm_sector]
+    if not any(digits.startswith(pfx) for pfx in sec_cfg["cn_prefixes"]):
+        return False, digits, "CN_CODE_SECTOR_MISMATCH"
+    return True, digits, "OK"
 
 
 def _q2(val: Decimal) -> str:
@@ -79,19 +114,49 @@ def evaluate_cbam_package(package: Mapping[str, Any]) -> dict[str, Any]:
     warnings: list[str] = []
 
     declarant_eori = str(package.get("authorized_declarant_eori") or "").strip().upper()
-    reporting_year = int(package.get("reporting_year", 2026))
+    raw_year = package.get("reporting_year", 2026)
+    if isinstance(raw_year, bool):
+        blockers.append(f"INVALID_REPORTING_YEAR:{raw_year!r}")
+        reporting_year = 2026
+    else:
+        try:
+            reporting_year = int(raw_year)
+            if str(raw_year).strip() != str(reporting_year) or reporting_year < 2026:
+                blockers.append(f"INVALID_REPORTING_YEAR:{raw_year!r}")
+                reporting_year = max(reporting_year, 2026)
+        except Exception:
+            blockers.append(f"INVALID_REPORTING_YEAR:{raw_year!r}")
+            reporting_year = 2026
     surrender_deadline = f"{reporting_year + 1}-09-30"
-    ets_price_eur = _dec(package.get("eu_ets_weekly_price_eur", "78.50"))
+
+    ets_price_eur, ets_ok = _parse_decimal(package.get("eu_ets_weekly_price_eur"), default="78.50")
+    if not ets_ok or ets_price_eur is None or ets_price_eur <= 0:
+        blockers.append(f"INVALID_EU_ETS_PRICE:{package.get('eu_ets_weekly_price_eur')!r}")
+        ets_price_eur = Decimal("0")
+
     verifier_id = str(package.get("accredited_verifier_id") or "").strip()
     verifier_report_sha256 = str(package.get("verification_report_sha256") or "").strip().lower()
-    certificates_purchased = _dec(package.get("cbam_certificates_held", "0"))
+
+    certificates_purchased, certs_ok = _parse_decimal(package.get("cbam_certificates_held"), default="0")
+    if not certs_ok or certificates_purchased is None or certificates_purchased < 0:
+        blockers.append(f"INVALID_CBAM_CERTIFICATES_HELD:{package.get('cbam_certificates_held')!r}")
+        certificates_purchased = Decimal("0")
+
     q_end_holdings = package.get("quarterly_holdings_tco2e") or {}
 
     if not _EORI_RE.match(declarant_eori):
         blockers.append(f"INVALID_AUTHORIZED_DECLARANT_EORI:{declarant_eori!r}")
 
-    shipments: Sequence[Mapping[str, Any]] = package.get("shipments") or []
-    if not shipments:
+    raw_shipments = package.get("shipments")
+    if raw_shipments is None:
+        shipments: Sequence[Any] = []
+    elif isinstance(raw_shipments, (str, bytes, bytearray, Mapping)) or not isinstance(raw_shipments, Sequence):
+        blockers.append("INVALID_CBAM_SHIPMENTS_SCHEMA")
+        shipments = []
+    else:
+        shipments = raw_shipments
+
+    if not shipments and "INVALID_CBAM_SHIPMENTS_SCHEMA" not in blockers:
         blockers.append("EMPTY_CBAM_SHIPMENTS")
 
     total_mass_de_minimis_scope = Decimal("0")
@@ -100,27 +165,50 @@ def evaluate_cbam_package(package: Mapping[str, Any]) -> dict[str, Any]:
     total_indirect_tco2e = Decimal("0")
     total_free_alloc_deduction_tco2e = Decimal("0")
     total_carbon_price_credit_eur = Decimal("0")
+    total_cp_cert_reduction = Decimal("0")
     bom_leaves: list[tuple[str, str]] = []
     evaluated_shipments: list[dict[str, Any]] = []
+    seen_shipment_ids: set[str] = set()
 
     for idx, sh in enumerate(shipments):
-        sid = str(sh.get("shipment_id") or f"SH-{idx+1}")
+        if not isinstance(sh, Mapping):
+            blockers.append(f"INVALID_SHIPMENT_ENTRY:{idx}")
+            continue
+
+        sid = str(sh.get("shipment_id") or f"SH-{idx+1}").strip()
+        if sid in seen_shipment_ids:
+            blockers.append(f"DUPLICATE_SHIPMENT_ID:{sid}")
+        seen_shipment_ids.add(sid)
+
         sector = str(sh.get("sector") or "").strip().upper()
-        cn_code = re.sub(r"[^0-9]", "", str(sh.get("cn_code") or ""))
         origin_iso = str(sh.get("origin_country") or "").strip().upper()
-        mass_t = _dec(sh.get("net_mass_tonnes", "0"))
-        use_actuals = bool(sh.get("use_verified_actual_emissions", True))
 
         if sector not in CBAM_SECTORS:
             blockers.append(f"UNKNOWN_CBAM_SECTOR:{sid}:{sector}")
             continue
         sec_cfg = CBAM_SECTORS[sector]
-        if not any(cn_code.startswith(pfx) for pfx in sec_cfg["cn_prefixes"]):
-            blockers.append(f"CN_CODE_SECTOR_MISMATCH:{sid}:{cn_code}:{sector}")
 
-        if mass_t <= 0:
+        cn_ok, cn_code, cn_reason = validate_cn_code(sh.get("cn_code"), sector)
+        if not cn_ok:
+            if cn_reason == "INVALID_CN_CODE_FORMAT":
+                blockers.append(f"INVALID_CN_CODE_FORMAT:{sid}:{sh.get('cn_code')!r}")
+            else:
+                blockers.append(f"CN_CODE_SECTOR_MISMATCH:{sid}:{cn_code}:{sector}")
+
+        if not _ISO2_RE.match(origin_iso):
+            blockers.append(f"INVALID_ORIGIN_COUNTRY:{sid}:{origin_iso!r}")
+
+        mass_t, mass_ok = _parse_decimal(sh.get("net_mass_tonnes"), default="0")
+        if not mass_ok or mass_t is None or mass_t <= 0:
             blockers.append(f"NON_POSITIVE_MASS:{sid}")
             continue
+
+        raw_use_actuals = sh.get("use_verified_actual_emissions", True)
+        if not isinstance(raw_use_actuals, bool):
+            blockers.append(f"INVALID_USE_ACTUALS_FLAG:{sid}:{raw_use_actuals!r}")
+            use_actuals = True
+        else:
+            use_actuals = raw_use_actuals
 
         if sector in DE_MINIMIS_EXCLUDED_SECTORS:
             has_non_exempt_sector = True
@@ -128,10 +216,22 @@ def evaluate_cbam_package(package: Mapping[str, Any]) -> dict[str, Any]:
             total_mass_de_minimis_scope += mass_t
 
         if use_actuals:
-            see_direct = _dec(sh.get("specific_direct_emissions_tco2e_per_t", "0"))
-            see_indirect = _dec(sh.get("specific_indirect_emissions_tco2e_per_t", "0")) if sec_cfg["indirect_in_scope"] else Decimal("0")
-            if see_direct <= 0:
+            see_direct, direct_ok = _parse_decimal(sh.get("specific_direct_emissions_tco2e_per_t"), default="0")
+            if not direct_ok or see_direct is None or see_direct <= 0:
                 blockers.append(f"MISSING_ACTUAL_DIRECT_EMISSIONS:{sid}")
+                see_direct = Decimal("0")
+            see_indirect_parsed, indirect_ok = _parse_decimal(
+                sh.get("specific_indirect_emissions_tco2e_per_t"), default="0"
+            )
+            if not indirect_ok or see_indirect_parsed is None or see_indirect_parsed < 0:
+                blockers.append(f"INVALID_INDIRECT_EMISSIONS:{sid}")
+                see_indirect = Decimal("0")
+            elif sec_cfg["indirect_in_scope"]:
+                see_indirect = see_indirect_parsed
+            else:
+                see_indirect = Decimal("0")
+                if see_indirect_parsed > 0:
+                    warnings.append(f"INDIRECT_EMISSIONS_OUT_OF_SCOPE_IGNORED:{sid}:{sector}")
         else:
             see_direct = sec_cfg["default_see_tco2e_per_t"]
             see_indirect = Decimal("0")
@@ -139,24 +239,54 @@ def evaluate_cbam_package(package: Mapping[str, Any]) -> dict[str, Any]:
 
         direct_t = mass_t * see_direct
         indirect_t = mass_t * see_indirect
-        free_alloc_t = _dec(sh.get("eu_ets_free_allocation_deduction_tco2e", "0"))
-        if free_alloc_t < 0 or free_alloc_t > (direct_t + indirect_t):
+        free_alloc_t, free_ok = _parse_decimal(sh.get("eu_ets_free_allocation_deduction_tco2e"), default="0")
+        if not free_ok or free_alloc_t is None or free_alloc_t < 0 or free_alloc_t > (direct_t + indirect_t):
             blockers.append(f"INVALID_FREE_ALLOCATION_DEDUCTION:{sid}")
             free_alloc_t = Decimal("0")
 
-        # Third-country carbon price deduction requires verified receipt hash + zero export rebate
-        cp_paid_eur = _dec(sh.get("third_country_carbon_price_paid_eur", "0"))
-        cp_rebate_eur = _dec(sh.get("third_country_export_rebate_eur", "0"))
+        # Third-country carbon price deduction (Art. 9): requires non-negative amounts,
+        # verified SHA-256 payment proof, net of export rebates, and capped at this shipment's
+        # remaining net embedded emissions liability (no refunds or cross-shipment spillover).
+        cp_paid_eur, cp_paid_ok = _parse_decimal(sh.get("third_country_carbon_price_paid_eur"), default="0")
+        cp_rebate_eur, cp_rebate_ok = _parse_decimal(sh.get("third_country_export_rebate_eur"), default="0")
         cp_proof_hash = str(sh.get("carbon_price_payment_proof_sha256") or "").strip().lower()
-        effective_cp_eur = max(Decimal("0"), cp_paid_eur - cp_rebate_eur)
-        if effective_cp_eur > 0 and not _HEX64_RE.match(cp_proof_hash):
-            blockers.append(f"UNVERIFIED_THIRD_COUNTRY_CARBON_PRICE:{sid}:missing_sha256_proof")
+        if (
+            not cp_paid_ok
+            or cp_paid_eur is None
+            or cp_paid_eur < 0
+            or not cp_rebate_ok
+            or cp_rebate_eur is None
+            or cp_rebate_eur < 0
+        ):
+            blockers.append(f"INVALID_THIRD_COUNTRY_CARBON_PRICE:{sid}")
             effective_cp_eur = Decimal("0")
+        else:
+            if cp_rebate_eur > cp_paid_eur:
+                warnings.append(f"EXPORT_REBATE_EXCEEDS_CARBON_PRICE:{sid}")
+            effective_cp_eur = max(Decimal("0"), cp_paid_eur - cp_rebate_eur)
+            if effective_cp_eur > 0 and not _HEX64_RE.match(cp_proof_hash):
+                blockers.append(f"UNVERIFIED_THIRD_COUNTRY_CARBON_PRICE:{sid}:missing_sha256_proof")
+                effective_cp_eur = Decimal("0")
+
+        shipment_net_before_cp = max(Decimal("0"), direct_t + indirect_t - free_alloc_t)
+        if ets_price_eur > 0 and effective_cp_eur > 0:
+            max_shipment_cp_eur = shipment_net_before_cp * ets_price_eur
+            if effective_cp_eur > max_shipment_cp_eur:
+                warnings.append(f"CARBON_PRICE_CREDIT_CAPPED_AT_SHIPMENT_LIABILITY:{sid}")
+                applied_cp_eur = max_shipment_cp_eur
+                shipment_cp_cert_reduction = shipment_net_before_cp
+            else:
+                applied_cp_eur = effective_cp_eur
+                shipment_cp_cert_reduction = effective_cp_eur / ets_price_eur
+        else:
+            applied_cp_eur = Decimal("0")
+            shipment_cp_cert_reduction = Decimal("0")
 
         total_direct_tco2e += direct_t
         total_indirect_tco2e += indirect_t
         total_free_alloc_deduction_tco2e += free_alloc_t
-        total_carbon_price_credit_eur += effective_cp_eur
+        total_carbon_price_credit_eur += applied_cp_eur
+        total_cp_cert_reduction += shipment_cp_cert_reduction
 
         row_obj = {
             "shipment_id": sid,
@@ -168,17 +298,20 @@ def evaluate_cbam_package(package: Mapping[str, Any]) -> dict[str, Any]:
             "direct_tco2e": _q3(direct_t),
             "indirect_tco2e": _q3(indirect_t),
             "free_allocation_deduction_tco2e": _q3(free_alloc_t),
-            "effective_carbon_price_eur": _q2(effective_cp_eur),
+            "effective_carbon_price_eur": _q2(applied_cp_eur),
         }
         evaluated_shipments.append(row_obj)
         bom_leaves.append((f"cbam:{sid}:{cn_code}", sha256_hex(canonical_json(row_obj))))
 
-    de_minimis_exempt = (not has_non_exempt_sector) and (total_mass_de_minimis_scope <= OMNIBUS_DE_MINIMIS_TONNES)
+    de_minimis_exempt = (
+        bool(evaluated_shipments)
+        and (not has_non_exempt_sector)
+        and (total_mass_de_minimis_scope <= OMNIBUS_DE_MINIMIS_TONNES)
+    )
 
     gross_embedded_tco2e = total_direct_tco2e + total_indirect_tco2e
-    cp_cert_reduction = (total_carbon_price_credit_eur / ets_price_eur) if ets_price_eur > 0 else Decimal("0")
     net_surrender_required = Decimal("0") if de_minimis_exempt else max(
-        Decimal("0"), gross_embedded_tco2e - total_free_alloc_deduction_tco2e - cp_cert_reduction
+        Decimal("0"), gross_embedded_tco2e - total_free_alloc_deduction_tco2e - total_cp_cert_reduction
     )
     surrender_shortfall = max(Decimal("0"), net_surrender_required - certificates_purchased)
     art26_penalty_exposure_eur = surrender_shortfall * ART26_PENALTY_EUR_PER_TCO2E
@@ -196,9 +329,13 @@ def evaluate_cbam_package(package: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(q_end_holdings, Mapping) and q_end_holdings:
             for q_label, q_info in q_end_holdings.items():
                 if not isinstance(q_info, Mapping):
+                    blockers.append(f"INVALID_QUARTERLY_HOLDING:{q_label}")
                     continue
-                cum_emb = _dec(q_info.get("cumulative_net_tco2e", "0"))
-                held = _dec(q_info.get("certificates_held", "0"))
+                cum_emb, cum_ok = _parse_decimal(q_info.get("cumulative_net_tco2e"), default="0")
+                held, held_ok = _parse_decimal(q_info.get("certificates_held"), default="0")
+                if not cum_ok or cum_emb is None or cum_emb < 0 or not held_ok or held is None or held < 0:
+                    blockers.append(f"INVALID_QUARTERLY_HOLDING:{q_label}")
+                    continue
                 required_50 = cum_emb * (OMNIBUS_QUARTERLY_HOLDING_PCT / Decimal("100"))
                 if held < required_50:
                     blockers.append(f"QUARTERLY_50PCT_HOLDING_BREACH:{q_label}:held={_q2(held)}<req={_q2(required_50)}")
@@ -324,8 +461,19 @@ def seal_cbam_attestation(
     }
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate_json_key:{k}")
+        obj[k] = v
+    return obj
+
+
 def verify_cbam_bundle(cert: Mapping[str, Any], *, ca_file: Path | None = None) -> tuple[bool, str]:
     """Verify bilateral Operator + EU-Accredited Verifier Ed25519 + RFC 3161 bundle."""
+    if not isinstance(cert, Mapping):
+        return False, "invalid_cbam_bundle_type"
     ok, reason = verify_cosigned_attestation(
         dict(cert),
         require_distinct_keys=True,
@@ -334,10 +482,37 @@ def verify_cbam_bundle(cert: Mapping[str, Any], *, ca_file: Path | None = None) 
     )
     if not ok:
         return False, reason
-    payload = cert.get("payload") or {}
-    if payload.get("schema_version") != SCHEMA_VERSION or not payload.get("cbam_pass"):
+    if cert.get("adapter") != ADAPTER_NAME:
+        return False, "invalid_cbam_adapter"
+    payload = cert.get("payload")
+    if not isinstance(payload, Mapping):
         return False, "invalid_cbam_payload_state"
+    if payload.get("schema_version") != SCHEMA_VERSION or payload.get("cbam_pass") is not True:
+        return False, "invalid_cbam_payload_state"
+    merkle = str(payload.get("emissions_bom_merkle_root") or "")
+    if not _HEX64_RE.match(merkle):
+        return False, "invalid_cbam_merkle_root"
     return True, reason
+
+
+def verify_cbam_bundle_bytes(raw_bytes: bytes, *, ca_file: Path | None = None) -> tuple[bool, str]:
+    """Verify raw serialized UTF-8 JSON bytes of a sealed CBAM evidence bundle."""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        return False, "invalid_bundle_bytes_type"
+    try:
+        text = bytes(raw_bytes).decode("utf-8")
+    except UnicodeDecodeError:
+        return False, "invalid_utf8_bundle"
+    try:
+        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith("duplicate_json_key:"):
+            return False, msg
+        return False, "invalid_json_bundle"
+    if not isinstance(parsed, dict):
+        return False, "invalid_cbam_bundle_type"
+    return verify_cbam_bundle(parsed, ca_file=ca_file)
 
 
 def build_sample_cbam_package(*, fail_mode: str | None = None) -> dict[str, Any]:
@@ -404,10 +579,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="EU CBAM 2027 Definitive Surrender Sealer")
     parser.add_argument("--input", type=Path, help="Path to CBAM JSON package (omit for built-in demo)")
     parser.add_argument("--fail-mode", default=None, help="Optional demo fail mode")
+    parser.add_argument("--key-dir", type=Path, default=None, help="Base directory for operator/verifier Ed25519 keys")
+    parser.add_argument("--out-bundle", type=Path, default=None, help="Write canonical sealed certificate JSON bundle")
+    parser.add_argument("--verify-bundle", type=Path, default=None, help="Offline verify a sealed CBAM JSON bundle")
+    parser.add_argument("--ca-file", type=Path, default=None, help="Optional TSA CA PEM file for RFC 3161 TSR verification")
     args = parser.parse_args(argv)
 
+    if args.verify_bundle is not None:
+        if not args.verify_bundle.is_file():
+            print(json.dumps({"verified": False, "reason": "bundle_not_found"}, indent=2))
+            return 2
+        ok, reason = verify_cbam_bundle_bytes(args.verify_bundle.read_bytes(), ca_file=args.ca_file)
+        print(json.dumps({"verified": ok, "reason": reason}, indent=2))
+        return 0 if ok else 2
+
     pkg = json.loads(args.input.read_text(encoding="utf-8")) if args.input else build_sample_cbam_package(fail_mode=args.fail_mode)
-    res = seal_cbam_attestation(pkg, deterministic_tsq=True)
+    base_key_dir = args.key_dir if args.key_dir is not None else DEFAULT_KEY_DIR
+    res = seal_cbam_attestation(
+        pkg,
+        operator_key_dir=base_key_dir / "cbam_operator",
+        verifier_key_dir=base_key_dir / "cbam_verifier",
+        deterministic_tsq=True,
+    )
+    if args.out_bundle is not None and res["certificate"] is not None:
+        args.out_bundle.parent.mkdir(parents=True, exist_ok=True)
+        args.out_bundle.write_bytes(canonical_json(res["certificate"]))
     print(json.dumps({"verdict": res["verdict"], "cbam_pass": res["cbam_pass"], "payload": res["evaluation"]["payload"]}, indent=2))
     return int(res["exit_code"])
 
