@@ -10,6 +10,7 @@ from .cbam_seal import (
     ART26_PENALTY_EUR_PER_TCO2E,
     CBAM_SECTORS,
     COUNTERPARTY_ROLE,
+    DE_MINIMIS_EXCLUDED_SECTORS,
     OMNIBUS_DE_MINIMIS_TONNES,
     OMNIBUS_QUARTERLY_HOLDING_PCT,
     PRIMARY_ROLE,
@@ -17,7 +18,9 @@ from .cbam_seal import (
     build_sample_cbam_package,
     evaluate_cbam_package,
     seal_cbam_attestation,
+    validate_cn_code,
     verify_cbam_bundle,
+    verify_cbam_bundle_bytes,
 )
 
 __all__ = [
@@ -25,6 +28,7 @@ __all__ = [
     "ART26_PENALTY_EUR_PER_TCO2E",
     "CBAM_SECTORS",
     "COUNTERPARTY_ROLE",
+    "DE_MINIMIS_EXCLUDED_SECTORS",
     "OMNIBUS_DE_MINIMIS_TONNES",
     "OMNIBUS_QUARTERLY_HOLDING_PCT",
     "PRIMARY_ROLE",
@@ -32,5 +36,7 @@ __all__ = [
     "build_sample_cbam_package",
     "evaluate_cbam_package",
     "seal_cbam_attestation",
+    "validate_cn_code",
     "verify_cbam_bundle",
+    "verify_cbam_bundle_bytes",
 ]

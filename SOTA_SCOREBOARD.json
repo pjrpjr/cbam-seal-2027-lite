@@ -1,0 +1,28 @@
+{
+  "mission_id": "MAINLINE-M13-CBAM-SEAL-2027",
+  "repo_url": "https://github.com/pjrpjr/cbam-seal-2027-lite.git",
+  "updated_utc": "2026-12-07T06:38:15Z",
+  "model": "gemini-4-neon-xhigh",
+  "tests_passed": 33,
+  "tests_total": 33,
+  "external_receipts_sha256": "3da9559dfa582f8c8224f8216b3fb21435482eb4d94e88d402bde39845ba8422",
+  "measured_metrics": {
+    "standalone_tests_passed": 1,
+    "schema_validation_tests_passed": 12,
+    "carbon_price_boundary_tests_passed": 10,
+    "tamper_rejection_tests_passed": 10,
+    "resource_warnings": 0,
+    "external_pip_dependencies": 0,
+    "cbam_sectors_verified": 6,
+    "canonical_bundle_bytes": 2763,
+    "exhaustive_one_byte_tamper_positions_tested": 2743,
+    "exhaustive_one_byte_tamper_rejected_pct": 100.0,
+    "rfc3161_offline_tsr_verified": true,
+    "cli_seal_exit_code": 0,
+    "cli_verify_ok_exit_code": 0,
+    "cli_verify_1byte_tamper_exit_code": 2,
+    "cli_shortfall_exit_code": 2
+  },
+  "verdict": "PASS_VERIFIED",
+  "next_wave_action": "Add DG TAXUD CBAM XML declaration serializer/validator, Annex I CN sub-heading exclusions (e.g. 7204 ferrous scrap), and cross-repo wire verification against pjrpjr/sovereign-verify-mcp."
+}
